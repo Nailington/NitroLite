@@ -41,7 +41,8 @@ public sealed class HybridHardwareController : IHardwareController, ILightingEle
     /// </summary>
     private readonly IHardwareDiagnosticSink? _diagnostics;
 
-    private IHardwareController? _wmi;
+    private readonly object _wmiCreationGate = new();
+    private volatile IHardwareController? _wmi;
     private bool _wmiCreated;
     private bool _disposed;
 
@@ -101,6 +102,14 @@ public sealed class HybridHardwareController : IHardwareController, ILightingEle
     }
 
     private bool _activeIsWmi;
+
+    /// <summary>Prefer direct WMI for operating modes and telemetry on a verified model with incomplete service support.</summary>
+    public Func<bool>? PreferWmiForModeAndTelemetry { get; init; }
+
+    private bool PreferModeAndTelemetryWmi => _useDirectWmi() && PreferWmiForModeAndTelemetry?.Invoke() == true;
+
+    private IHardwareController? ConnectedModeAndTelemetryWmi =>
+        PreferModeAndTelemetryWmi && _wmi is { IsAvailable: true } wmi ? wmi : null;
 
     /// <summary>
     /// True when this process already holds an elevated token. Defaults to the real check; the tests replace it so no
@@ -169,25 +178,27 @@ public sealed class HybridHardwareController : IHardwareController, ILightingEle
     /// </summary>
     private IHardwareController? EnsureWmi()
     {
-        if (_wmiCreated) return _wmi;
-        _wmiCreated = true;
-
-        try
+        lock (_wmiCreationGate)
         {
-            _wmi = _wmiFactory();
-        }
-        catch (Exception ex)
-        {
-            AppLog.Warn("The direct WMI backend could not be created", ex.Message);
-            _wmi = null;
-        }
+            if (_wmiCreated) return _wmi;
+            _wmiCreated = true;
 
-        return _wmi;
+            try
+            {
+                _wmi = _wmiFactory();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("The direct WMI backend could not be created", ex.Message);
+            }
+
+            return _wmi;
+        }
     }
 
     /// <summary>
     /// Starts the direct-WMI backend at launch, without waiting for the settings button, when the process is already
-    /// elevated and the Acer service is not answering.
+    /// elevated and the Acer service is unavailable or the model needs WMI for modes and telemetry.
     /// <para>
     /// This is the payoff of the optional Task Scheduler entry: a task launched with <c>HighestAvailable</c> gives the
     /// process an elevated token, the helper inherits it, and no prompt appears. Asking the user to press a button
@@ -202,7 +213,7 @@ public sealed class HybridHardwareController : IHardwareController, ILightingEle
     {
         if (!_useDirectWmi()) return false;
         if (!IsElevated()) return false;
-        if (await _serviceHealthy().ConfigureAwait(false)) return false;
+        if (!PreferModeAndTelemetryWmi && await _serviceHealthy().ConfigureAwait(false)) return false;
 
         bool started = await StartDirectWmiAsync().ConfigureAwait(false);
         if (started) AppLog.Info("Direct WMI was enabled at startup", "The process is already elevated; UAC was not asked.");
@@ -244,6 +255,21 @@ public sealed class HybridHardwareController : IHardwareController, ILightingEle
         var backend = await ResolveAsync().ConfigureAwait(false);
         var capabilities = await backend.GetCapabilitiesAsync().ConfigureAwait(false);
 
+        var direct = await GetModeAndTelemetryWmiAsync().ConfigureAwait(false);
+        if (direct != null && direct != backend)
+        {
+            var wmiCapabilities = await direct.GetCapabilitiesAsync().ConfigureAwait(false);
+            if (wmiCapabilities.ServiceAvailable)
+            {
+                capabilities = capabilities with
+                {
+                    OperatingModeControl = wmiCapabilities.OperatingModeControl,
+                    SupportedOperatingModes = wmiCapabilities.SupportedOperatingModes,
+                    SupportedModeMask = wmiCapabilities.SupportedModeMask
+                };
+            }
+        }
+
         if (UseAcerNativeProfiles?.Invoke() == true)
         {
             var current = await ReadNativeModeAsync(backend).ConfigureAwait(false);
@@ -273,14 +299,29 @@ public sealed class HybridHardwareController : IHardwareController, ILightingEle
         return mode.HasValue ? capabilities with { BatteryChargeLimit = true } : capabilities;
     }
 
-    public async Task<MonitorData?> GetMonitorDataAsync() => await (await ResolveAsync().ConfigureAwait(false))
-        .GetMonitorDataAsync().ConfigureAwait(false);
+    private async Task<IHardwareController?> GetModeAndTelemetryWmiAsync()
+    {
+        // A capability scan or one-shot mode command can arrive before elevated startup finishes. Wait for the
+        // connection when the process already has permission. Otherwise the user can choose Start control.
+        var connected = ConnectedModeAndTelemetryWmi;
+        if (connected != null || !PreferModeAndTelemetryWmi || !IsElevated()) return connected;
+
+        var wmi = EnsureWmi();
+        return wmi != null && await wmi.EnsureConnectedAsync().ConfigureAwait(false) ? wmi : null;
+    }
+
+    public async Task<MonitorData?> GetMonitorDataAsync()
+    {
+        var direct = ConnectedModeAndTelemetryWmi;
+        var backend = direct ?? await ResolveAsync().ConfigureAwait(false);
+        return await ReadMonitorDataAsync(backend, fallbackToAgent: direct != null).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// The telemetry poll's own entry point. It differs from <see cref="GetMonitorDataAsync"/> in one way: it never
     /// starts the direct-WMI backend, so opening the window on a machine with no Acer service does not raise an
     /// elevation prompt. The WMI path is used only once it is already connected — the user started it from the
-    /// settings page, or a write needed it — and the service is still not answering.
+    /// settings page, or a write needed it — and the service is unavailable or the model prefers WMI telemetry.
     /// </summary>
     /// <remarks>
     /// This has to be the method the polling loop calls, and for a while it was not: the loop called
@@ -292,8 +333,14 @@ public sealed class HybridHardwareController : IHardwareController, ILightingEle
     /// </remarks>
     public async Task<MonitorData?> GetTelemetryAsync()
     {
-        var primary = _wmi is { IsAvailable: true } && !await _serviceHealthy().ConfigureAwait(false) ? _wmi : _agent;
-        var data = await primary.GetMonitorDataAsync().ConfigureAwait(false);
+        var direct = ConnectedModeAndTelemetryWmi;
+        var primary = direct ?? _agent;
+        if (direct == null && _useDirectWmi() && _wmi is { IsAvailable: true } wmi &&
+            !await _serviceHealthy().ConfigureAwait(false))
+        {
+            primary = wmi;
+        }
+        var data = await ReadMonitorDataAsync(primary, fallbackToAgent: direct != null).ConfigureAwait(false);
         if (data != null || _legacyTelemetry == null) return data;
         var now = Environment.TickCount64;
         var next = Interlocked.Read(ref _nextLegacyPoll);
@@ -303,9 +350,15 @@ public sealed class HybridHardwareController : IHardwareController, ILightingEle
         return legacy;
     }
 
+    private async Task<MonitorData?> ReadMonitorDataAsync(IHardwareController backend, bool fallbackToAgent)
+    {
+        var data = await backend.GetMonitorDataAsync().ConfigureAwait(false);
+        return data == null && fallbackToAgent ? await _agent.GetMonitorDataAsync().ConfigureAwait(false) : data;
+    }
+
     public async Task<OperatingMode?> GetOperatingModeAsync()
     {
-        var backend = await ResolveAsync().ConfigureAwait(false);
+        var backend = await GetModeAndTelemetryWmiAsync().ConfigureAwait(false) ?? await ResolveAsync().ConfigureAwait(false);
         if (UseAcerNativeProfiles?.Invoke() == true) return await ReadNativeModeAsync(backend).ConfigureAwait(false);
         if (UseWindowsModes) return WindowsPowerModeMapping.ToMode(WindowsPowerMode!.Read(), _lastWindowsMode);
 
@@ -314,7 +367,7 @@ public sealed class HybridHardwareController : IHardwareController, ILightingEle
 
     public async Task<bool> SetOperatingModeAsync(OperatingMode mode)
     {
-        var backend = await ResolveAsync().ConfigureAwait(false);
+        var backend = await GetModeAndTelemetryWmiAsync().ConfigureAwait(false) ?? await ResolveAsync().ConfigureAwait(false);
         if (UseAcerNativeProfiles?.Invoke() == true)
         {
             if (!AcerNativeProfiles.Modes.Contains(mode)) return false;

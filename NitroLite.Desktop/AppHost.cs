@@ -852,6 +852,12 @@ public sealed class AppHost : IDisposable
             // Only a profile that lists the firmware's mode setter as unsupported switches modes through Windows; every
             // other model keeps writing its mode to the laptop's firmware. Read once, on first use.
             WindowsPowerMode = new NitroLite.Windows.Core.Hardware.WindowsPowerModeService(),
+            // On this BIOS the Acer service answers the handshake but lacks working modes and full sensor data.
+            PreferWmiForModeAndTelemetry = () =>
+            {
+                var current = CurrentIdentity();
+                return current.ModelCode == "ANV16-42" && current.BiosVersion == "1.09";
+            },
             UseAcerNativeProfiles = () =>
             {
                 var current = CurrentIdentity();
@@ -861,9 +867,7 @@ public sealed class AppHost : IDisposable
         };
 
         // The Task Scheduler entry starts this process already elevated. Use that token to bring the direct-WMI
-        // backend up immediately when the Acer service is not answering, so the user never sees a UAC prompt:
-        // AutoStartDirectWmiAsync is a no-op when the process is not elevated, the service is healthy, or the
-        // user pinned the app to the service path.
+        // backend up when the Acer service is unavailable or the model needs WMI for modes and telemetry.
         _ = Task.Run(async () =>
         {
             try
